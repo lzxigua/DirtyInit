@@ -5896,11 +5896,25 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
      * they get reparented, keep inheriting our stdout, and any caller that
      * pipes dexec output (e.g. 'dexec ... | tail') blocks forever waiting
      * for an EOF that never arrives. */
+    /* Only spawn the live logcat feed when a human is watching.
+     *
+     * When stdout is a pipe or a file the feed is useless (the caller sees
+     * the filtered lines interleaved with its own output) and harmful: the
+     * "sh -c 'logcat | grep'" pipeline holds a duplicate of our stdout, so
+     * 'dexec ... | tail' never sees EOF even after dexec itself returns.
+     * Skipping it in that case removes the whole class of hang. */
+    if (!isatty(STDOUT_FILENO)) {
+        logcat_pid = 0;
+    } else {
     logcat_pid = fork();
     if (logcat_pid == 0) {
-        setpgid(0, 0);                 /* become process-group leader */
+        /* New session: own process group, no controlling tty. Combined with
+         * the group kill in cleanup this guarantees the pipeline cannot
+         * outlive us. */
+        setsid();
         signal(SIGTERM, SIG_DFL);      /* drop inherited handlers */
         signal(SIGINT, SIG_DFL);
+        signal(SIGHUP, SIG_IGN);       /* no ctty: do not die on hangup */
         char filter_cmd[1024];
         snprintf(filter_cmd, sizeof(filter_cmd),
             "exec logcat -b all -T '%s' -v brief"
@@ -5909,9 +5923,10 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         execlp("sh", "sh", "-c", filter_cmd, NULL);
         _exit(127);
     }
+    }
     if (logcat_pid > 0) {
-        /* Mirror setpgid in the parent to close the race where we would
-         * signal before the child reaches its own setpgid() call. */
+        /* The child called setsid(), so its pgid became its own pid; mirror
+         * that here only to narrow the startup race. */
         setpgid(logcat_pid, logcat_pid);
         track_child(logcat_pid);
     }
