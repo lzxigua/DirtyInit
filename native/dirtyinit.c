@@ -108,7 +108,7 @@ static void ovlog_write(int prio, const char *fmt, ...) {
 #define PAGE_SIZE       4096
 #define DATA_OFFSET     64
 #define DATA_SIZE       (PAGE_SIZE - DATA_OFFSET)
-#define INPUT_BUF_SIZE  32768
+#define INPUT_BUF_SIZE  2048
 #define CWD_SIZE        1024
 #define MAX_ARGS        64
 #define RECONNECT_MAX   3
@@ -191,6 +191,10 @@ static void ovlog_write(int prio, const char *fmt, ...) {
 #define SYS_prlimit64   261
 #define SYS_setns       268
 #define SYS_finit_module 273
+/* arm64 / asm-generic supplementary-group syscalls.
+ * NOTE: the SYS_getgroups define earlier in this file (80) is the x86_64
+ * value and is unused — on arm64 getgroups is 158 and setgroups is 159. */
+#define SYS_setgroups   159
 
 /* clone flags */
 #define MY_CLONE_VFORK  0x00004000
@@ -1425,6 +1429,106 @@ static const char *uid_name(uint32_t id) {
         if (android_ids[i].id == id) return android_ids[i].name;
     }
     return NULL;
+}
+
+/* ── Supplementary groups (dexec --groups) ──────────────────────────────── */
+
+/* The equivalent of the "groups" set that adbd installs for an adb shell.
+ * dexec children inherit init's groups (0 and readproc only), which is why
+ * a uid-0 shell-domain child still cannot reach shell_data_file paths. */
+#define DEXEC_DEFAULT_GROUPS \
+    { 2000, 1004, 1007, 1011, 1015, 1028, 1078, 1079, \
+      3001, 3002, 3003, 3006, 3009, 3011 }
+
+#define GID_UNKNOWN 0xFFFFFFFFu
+
+/* Local ASCII case-insensitive compare: avoids depending on strcasecmp,
+ * which is only declared under _DEFAULT_SOURCE/_GNU_SOURCE. */
+static int gid_name_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
+        char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
+        if (ca != cb) return 0;
+        a++; b++;
+    }
+    return *a == *b;
+}
+
+static uint32_t gid_by_name(const char *name) {
+    for (int i = 0; android_ids[i].name; i++)
+        if (gid_name_eq(android_ids[i].name, name)) return android_ids[i].id;
+    return GID_UNKNOWN;
+}
+
+static int parse_gid_token(const char *tok, uint32_t *out) {
+    if (!tok || !*tok) return -1;
+    char *end = NULL;
+    unsigned long v = strtoul(tok, &end, 0);
+    if (end && *end == '\0') { *out = (uint32_t)v; return 0; }
+    uint32_t g = gid_by_name(tok);
+    if (g == GID_UNKNOWN) return -1;
+    *out = g;
+    return 0;
+}
+
+/* Spec: comma/colon/space separated names or numeric ids.
+ * A leading '+' means "append to the default adb-shell set". */
+static int parse_gid_spec(const char *spec, uint32_t *out, int max,
+                          int *count, int *append) {
+    char buf[1024];
+    strncpy(buf, spec, sizeof(buf) - 1);
+    buf[sizeof(buf) - 1] = '\0';
+
+    int n = 0;
+    char *p = buf;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '+') { *append = 1; p++; }
+
+    /* Hand-rolled tokenizer: no strtok_r dependency (keeps the client
+     * buildable with -std=c11 on hosts that hide POSIX symbols). */
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',' || *p == ':') p++;
+        if (!*p) break;
+        char *tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != ',' && *p != ':') p++;
+        char saved = *p;
+        *p = '\0';
+
+        uint32_t g = 0;
+        int bad = (parse_gid_token(tok, &g) != 0);
+        if (bad) fprintf(stderr, "dexec: unknown group name: '%s'\n", tok);
+        *p = saved;
+        if (bad) return -1;
+        if (n < max) out[n++] = g;
+    }
+    *count = n;
+    return 0;
+}
+
+/* setgroups(count, list) — executed by the relay while it is still init. */
+static int setgroups_relay(int sock, const uint32_t *gids, int n) {
+    uint8_t dbuf[DATA_SIZE];
+    memset(dbuf, 0, sizeof(dbuf));
+    for (int i = 0; i < n; i++) pack_u32(dbuf + (size_t)i * 4, gids[i]);
+    return (int)send_syscall(sock, SYS_setgroups,
+                             (uint64_t)n, 0, 0, 0, 0, 0,
+                             FLAG_X1_DATA,
+                             dbuf, (size_t)n * 4,
+                             NULL, 0);
+}
+
+/* Print the Groups: line of /proc/self/status as seen by the relay process. */
+static void show_relay_groups(int sock) {
+    uint8_t *st = NULL;
+    ssize_t sz = relay_read_file(sock, "/proc/self/status", &st, 8192);
+    if (sz <= 0) return;
+    char *line = strstr((char *)st, "Groups:");
+    if (line) {
+        char *nl = strchr(line, '\n');
+        if (nl) *nl = '\0';
+        printf("[*] %s\n", line);
+    }
+    free(st);
 }
 
 /* SHA-256 implementation (for sha256sum command) */
@@ -5248,10 +5352,22 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
             "Usage:\n"
             "  dexec <binary> [args...]                 Auto-detect domain from file label\n"
             "  dexec -d <domain|path> <binary> [args...]  Explicit domain override\n"
+            "  dexec --groups adb ...                   Add the adb-shell group set\n"
             "  /absolute/path [args...]                 Shorthand for dexec <path>\n"
             "\n"
             "Arguments:\n"
             "  -d <domain>    SELinux domain: short name, full context, or binary path\n"
+            "  -g, --groups <spec>\n"
+            "                 Supplementary groups for the exec'd process. Names\n"
+            "                 (ANDROID ids) or numbers, separated by , : or spaces.\n"
+            "                 e.g. --groups shell,inet,sdcard_rw  or  --groups 2000:3003\n"
+            "                 A leading '+' appends to the built-in adb-shell set.\n"
+            "                 Applied by the relay (init domain) right before fork;\n"
+            "                 requires the relay to pass the setgroups check.\n"
+            "  --groups adb   Shortcut for the adb shell group set: shell,cache,log,\n"
+            "                 adb,sdcard_rw,sdcard_r,ext_data_rw,ext_obb_rw,\n"
+            "                 net_bt_admin,net_bt,inet,net_bw_stats,readproc,uhid\n"
+            "  --keep-groups  Keep the relay's own groups (0,readproc) as well\n"
             "  <binary>       Absolute path to executable (must be valid entrypoint)\n"
             "  [args...]      Arguments passed to the exec'd binary\n"
         );
@@ -5266,6 +5382,8 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
 
     /* ── Phase 0: Parse -d/--domain flag ────────────────────────────── */
     const char *explicit_domain = NULL;
+    const char *groups_spec = NULL;
+    int keep_groups = 0;
     int cmd_start = 1;  /* index into argv where the command starts */
 
     for (int i = 1; i < argc; i++) {
@@ -5298,6 +5416,47 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         /* First non-flag argument: stop scanning */
         if (argv[i][0] != '-')
             break;
+    }
+
+    /* ── Phase 0b: Parse -g/--groups, --keep-groups (order independent) ── */
+    {
+        int i = cmd_start;
+        while (i < argc) {
+            if (strcmp(argv[i], "-d") == 0 || strcmp(argv[i], "--domain") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "dexec: %s requires a domain argument\n", argv[i]);
+                    return 1;
+                }
+                explicit_domain = argv[i + 1];
+                i += 2;
+            } else if (strncmp(argv[i], "--domain=", 9) == 0) {
+                explicit_domain = argv[i] + 9;
+                size_t edl = strlen(explicit_domain);
+                if (edl >= 2 &&
+                    ((explicit_domain[0] == '"' && explicit_domain[edl-1] == '"') ||
+                     (explicit_domain[0] == '\'' && explicit_domain[edl-1] == '\''))) {
+                    ((char *)explicit_domain)[edl-1] = '\0';
+                    explicit_domain++;
+                }
+                i += 1;
+            } else if (strcmp(argv[i], "-g") == 0 || strcmp(argv[i], "--groups") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "dexec: %s requires a group list\n", argv[i]);
+                    return 1;
+                }
+                groups_spec = argv[i + 1];
+                i += 2;
+            } else if (strncmp(argv[i], "--groups=", 9) == 0) {
+                groups_spec = argv[i] + 9;
+                i += 1;
+            } else if (strcmp(argv[i], "--keep-groups") == 0) {
+                keep_groups = 1;
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        cmd_start = i;
     }
 
     if (cmd_start >= argc && explicit_domain) {
@@ -5487,6 +5646,43 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         }
     }
 
+    /* ── Phase 2b: Resolve the supplementary group list ─────────────── */
+    uint32_t gids[64];
+    int ngids = 0;
+    int apply_groups = 0;
+
+    if (groups_spec) {
+        static const uint32_t adb_defaults[] = DEXEC_DEFAULT_GROUPS;
+        int append = 0;
+        if (gid_name_eq(groups_spec, "adb") ||
+            gid_name_eq(groups_spec, "default")) {
+            for (size_t k = 0; k < sizeof(adb_defaults) / sizeof(adb_defaults[0]); k++)
+                gids[ngids++] = adb_defaults[k];
+            append = 1;
+        } else if (parse_gid_spec(groups_spec, gids, (int)(sizeof(gids)/sizeof(gids[0])),
+                                  &ngids, &append) != 0) {
+            return 1;
+        } else if (append) {
+            /* '+' prefix: keep the requested ids, add the adb defaults */
+            for (size_t k = 0; k < sizeof(adb_defaults) / sizeof(adb_defaults[0]); k++) {
+                uint32_t g = adb_defaults[k];
+                int dup = 0;
+                for (int j = 0; j < ngids; j++) if (gids[j] == g) { dup = 1; break; }
+                if (!dup && ngids < (int)(sizeof(gids)/sizeof(gids[0]))) gids[ngids++] = g;
+            }
+        }
+        if (keep_groups) {
+            /* relay's own groups: gid 0 plus readproc(3009) */
+            static const uint32_t inherited[] = { 0, 3009 };
+            for (size_t k = 0; k < sizeof(inherited) / sizeof(inherited[0]); k++) {
+                int dup = 0;
+                for (int j = 0; j < ngids; j++) if (gids[j] == inherited[k]) { dup = 1; break; }
+                if (!dup && ngids < (int)(sizeof(gids)/sizeof(gids[0]))) gids[ngids++] = inherited[k];
+            }
+        }
+        apply_groups = 1;
+    }
+
     /* ── Phase 3: Execute (same protocol as before) ────────────────── */
     printf("[*] dexec: %s -> %s\n", exec_binary, context);
 
@@ -5506,6 +5702,30 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         goto cleanup;
     }
     execcon_set = 1;
+
+    /* Apply supplementary groups from the relay (still init domain, still
+     * uid 0). This is the same effect as init.rc's "groups" service
+     * option: the exec'd child inherits the new group set. */
+    if (apply_groups) {
+        printf("[*] dexec: setgroups(");
+        for (int i = 0; i < ngids; i++) {
+            printf("%s%u", i ? "," : "", gids[i]);
+            const char *gn = uid_name(gids[i]);
+            if (gn) printf("(%s)", gn);
+        }
+        printf(")\n");
+
+        int64_t gr = setgroups_relay(sock, gids, ngids);
+        if (gr < 0) {
+            fprintf(stderr,
+                "dexec: setgroups failed: %s (errno %lld)\n"
+                "  The relay domain is not allowed to change supplementary\n"
+                "  groups. Check: adb logcat | grep 'avc.*setgroups'\n",
+                errno_str((int)-gr), (long long)-gr);
+            goto cleanup;
+        }
+        show_relay_groups(sock);
+    }
 
     /* Open logdw for markers (non-fatal if it fails) */
     logdw_fd = logdw_open(sock);
@@ -5560,19 +5780,8 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
     }
 
     /* --- TALKING TO CHILD --- */
-    /* Build execve page: strings at data[0..argv_off), pointer arrays at data[argv_off..DATA_SIZE) */
+    /* Build execve page: strings at data[0..2047], argv ptrs at data[2048..] */
     {
-        const char *env_strings[] = {
-            "ANDROID_DATA=/data",
-            "ANDROID_ART_ROOT=/apex/com.android.art",
-            "ANDROID_ROOT=/system",
-            "ANDROID_TZDATA_ROOT=/apex/com.android.tzdata",
-            "LD_LIBRARY_PATH=/apex/com.android.art/lib64:/apex/com.android.runtime/lib64:/system/lib64",
-            "BOOTCLASSPATH=/apex/com.android.art/javalib/core-oj.jar:/apex/com.android.art/javalib/core-libart.jar:/apex/com.android.art/javalib/okhttp.jar:/apex/com.android.art/javalib/bouncycastle.jar:/apex/com.android.art/javalib/apache-xml.jar:/system/framework/framework.jar:/system/framework/framework-graphics.jar:/system/framework/ext.jar:/system/framework/telephony-common.jar:/system/framework/voip-common.jar:/system/framework/ims-common.jar:/apex/com.android.i18n/javalib/core-icu4j.jar:/system/framework/featurelayer-widget.jar:/system/framework/hwEmui.jar:/system/framework/hwPartBasicplatform.jar:/system/framework/telephony-separated.jar:/system/framework/hwTelephony-common.jar:/system/framework/hwPartTelephony.jar:/system/framework/hwPartTelephonyVSim.jar:/system/framework/hwPartTelephonyCust.jar:/system/framework/hwPartTelephonyFullnetworkOpt.jar:/system/framework/hwPartTelephonyTimezoneOpt.jar:/system/framework/hwPartTelephonyOpt.jar:/system/framework/hwPartSecurity.jar:/system/framework/hwPartUserIAM.jar:/system/framework/hwPartSecurityFaceId.jar:/system/framework/hwIms-common.jar:/system/framework/hwPartMedia.jar:/system/framework/hwPartConnectivity.jar:/system/framework/hwPartPowerOffice.jar:/system/framework/hwPartDeviceVirtualization.jar:/system/framework/hwPartAirSharing.jar:/system/framework/hwPartDefaultDFR.jar:/system/framework/hwPartDFR.jar:/system/framework/hwPartMagicWindow.jar:/system/framework/hwPartsXlayout.jar:/system/framework/hwPartIaware.jar:/system/framework/hwPartMdm.jar:/system/framework/hwPartVr.jar:/system/framework/hwframework.jar:/system/framework/com.huawei.nfc.jar:/system/framework/org.ifaa.android.manager.jar:/system/framework/hwperf.jar:/system/framework/hwcustEmui.jar:/system/framework/hwcustframework.jar:/system/framework/servicehost.jar:/system/framework/hwcustIms-common.jar:/system/framework/hwcustTelephony-common.jar:/system/framework/hwIAwareAL.jar:/system/framework/zframework.z.jar",
-            "PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin",
-            NULL
-        };
-
         uint8_t page[PAGE_SIZE];
         memset(page, 0, PAGE_SIZE);
 
@@ -5580,28 +5789,17 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         int str_offsets[MAX_ARGS];
         int exec_argc = argc - exec_argv_start;
 
-        int env_count = 0;
-        while (env_strings[env_count] != NULL) env_count++;
-
-        if (exec_argc > MAX_ARGS - 1) {
+        if (exec_argc > MAX_ARGS - 1 ||
+            2048 + ((size_t)exec_argc + 1) * 8 > DATA_SIZE) {
             fprintf(stderr, "dexec: too many arguments (%d)\n", exec_argc);
             goto child_abort;
         }
-
-        int ptr_bytes = (exec_argc + 1) * 8 + (env_count + 1) * 8;
-        if (ptr_bytes > DATA_SIZE) {
-            fprintf(stderr, "dexec: pointer arrays too large (%d bytes > %d DATA_SIZE)\n",
-                    ptr_bytes, DATA_SIZE);
-            goto child_abort;
-        }
-        int argv_off = DATA_SIZE - ptr_bytes;
-        int envp_off = argv_off + (exec_argc + 1) * 8;
 
         uint8_t *data = page + DATA_OFFSET;
 
         /* Pack exec binary path at offset 0 (used by x0 for filename) */
         size_t blen = strlen(exec_binary) + 1;
-        if (blen > (size_t)argv_off) {
+        if (blen > 2048) {
             fprintf(stderr, "dexec: path too long\n");
             goto child_abort;
         }
@@ -5612,9 +5810,8 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         for (int i = 0; i < exec_argc; i++) {
             const char *arg = argv[exec_argv_start + i];
             size_t alen = strlen(arg) + 1;
-            if (str_off + (int)alen > argv_off) {
-                fprintf(stderr, "dexec: argv too large (overflow at %d, limit %d)\n",
-                        str_off + (int)alen, argv_off);
+            if (str_off + (int)alen > 2048) {
+                fprintf(stderr, "dexec: argv too large\n");
                 goto child_abort;
             }
             str_offsets[i] = str_off;
@@ -5622,39 +5819,17 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
             str_off += (int)alen;
         }
 
-        /* Pack envp strings after argv strings */
-        int env_offsets[MAX_ARGS];
-        int env_str_off = str_off;
-        for (int i = 0; i < env_count; i++) {
-            size_t elen = strlen(env_strings[i]) + 1;
-            if (env_str_off + (int)elen > argv_off) {
-                fprintf(stderr,
-                    "dexec: envp strings overflow at [%d/%d] \"%s\" (need %d at off %d, limit %d)\n",
-                    i, env_count, env_strings[i],
-                    env_str_off + (int)elen, env_str_off, argv_off);
-                goto child_abort;
-            }
-            env_offsets[i] = env_str_off;
-            memcpy(data + env_str_off, env_strings[i], elen);
-            env_str_off += (int)elen;
-        }
-
-        /* Pack argv pointer array at data + argv_off */
+        /* Pack argv pointer array at offset 2048 */
         for (int i = 0; i < exec_argc; i++)
-            pack_u64(data + argv_off + i * 8, data_base + (uint64_t)str_offsets[i]);
-        pack_u64(data + argv_off + exec_argc * 8, 0);
+            pack_u64(data + 2048 + i * 8, data_base + (uint64_t)str_offsets[i]);
+        pack_u64(data + 2048 + exec_argc * 8, 0);
 
-        /* Pack envp pointer array at data + envp_off */
-        for (int i = 0; i < env_count; i++)
-            pack_u64(data + envp_off + i * 8, data_base + (uint64_t)env_offsets[i]);
-        pack_u64(data + envp_off + env_count * 8, 0);
-
-        /* Page header: execve(path, argv, envp) */
+        /* Page header: execve(path, argv, NULL) */
         pack_u64(page + 0,  SYS_execve);
         pack_u64(page + 8,  0);            /* x0: path at data+0 */
-        pack_u64(page + 16, argv_off);     /* x1: argv ptr array */
-        pack_u64(page + 24, envp_off);     /* x2: envp ptr array */
-        pack_u32(page + 56, FLAG_X0_DATA | FLAG_X1_DATA | FLAG_X2_DATA);
+        pack_u64(page + 16, 2048);         /* x1: argv at data+2048 */
+        pack_u64(page + 24, 0);            /* x2: envp = NULL (no FLAG) */
+        pack_u32(page + 56, FLAG_X0_DATA | FLAG_X1_DATA);
 
         send_full(sock, page, PAGE_SIZE);
         uint8_t resp[PAGE_SIZE];
@@ -7011,17 +7186,7 @@ static int cmd_xxd(int sock, int argc, char *argv[]) {
 static int cmd_base64(int sock, int argc, char *argv[]) {
     int decode = 0;
     const char *file = NULL;
-    int redir_type = 0;
-    const char *redir_file = NULL;
 
-    // 1. 解析重定向符 (处理 > 或 >>)
-    int redir_idx = find_redirect(argc, argv, &redir_type);
-    if (redir_idx > 0 && redir_idx + 1 < argc) {
-        redir_file = argv[redir_idx + 1];
-        argc = redir_idx; // 截断参数，防止后面的目标文件名被误认为源文件
-    }
-
-    // 2. 解析 -d 和源文件
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "-d") == 0) decode = 1;
         else file = argv[i];
@@ -7039,11 +7204,6 @@ static int cmd_base64(int sock, int argc, char *argv[]) {
         return 1;
     }
 
-    // 3. 准备输出缓冲区 (防止文件太大撑爆，最大按 64KB 算)
-    uint8_t out_buf[65536];
-    size_t out_len = 0;
-    #define OUT_CHAR(c) do { if (out_len < sizeof(out_buf)) out_buf[out_len++] = (uint8_t)(c); } while(0)
-
     if (decode) {
         /* Decode base64 */
         size_t i = 0;
@@ -7058,11 +7218,11 @@ static int cmd_base64(int sock, int argc, char *argv[]) {
             unsigned char c = (i < (size_t)sz && data[i] != '=') ? (unsigned char)b64_dec_table[data[i++]] : 0;
             unsigned char d_val = (i < (size_t)sz && data[i] != '=') ? (unsigned char)b64_dec_table[data[i++]] : 0;
 
-            OUT_CHAR((char)((a << 2) | (b >> 4)));
+            putchar((char)((a << 2) | (b >> 4)));
             if (i >= 3 && data[i-2] != '=')
-                OUT_CHAR((char)(((b & 0xF) << 4) | (c >> 2)));
+                putchar((char)(((b & 0xF) << 4) | (c >> 2)));
             if (i >= 4 && data[i-1] != '=')
-                OUT_CHAR((char)(((c & 0x3) << 6) | d_val));
+                putchar((char)(((c & 0x3) << 6) | d_val));
         }
     } else {
         /* Encode */
@@ -7072,43 +7232,18 @@ static int cmd_base64(int sock, int argc, char *argv[]) {
             unsigned char b = (i + 1 < sz) ? data[i + 1] : 0;
             unsigned char c = (i + 2 < sz) ? data[i + 2] : 0;
 
-            OUT_CHAR(b64_enc[a >> 2]);
-            OUT_CHAR(b64_enc[((a & 3) << 4) | (b >> 4)]);
-            OUT_CHAR((i + 1 < sz) ? b64_enc[((b & 0xF) << 2) | (c >> 6)] : '=');
-            OUT_CHAR((i + 2 < sz) ? b64_enc[c & 0x3F] : '=');
+            putchar(b64_enc[a >> 2]);
+            putchar(b64_enc[((a & 3) << 4) | (b >> 4)]);
+            putchar((i + 1 < sz) ? b64_enc[((b & 0xF) << 2) | (c >> 6)] : '=');
+            putchar((i + 2 < sz) ? b64_enc[c & 0x3F] : '=');
 
             col += 4;
-            if (col >= 76) { OUT_CHAR('\n'); col = 0; }
+            if (col >= 76) { putchar('\n'); col = 0; }
         }
-        if (col > 0) OUT_CHAR('\n');
+        if (col > 0) putchar('\n');
     }
 
-    // 4. 根据是否有重定向，决定写文件还是打印到屏幕
-    if (redir_file) {
-        char abs_dst[CWD_SIZE];
-        resolve_path(redir_file, abs_dst);
-
-        int oflags = MY_O_WRONLY | MY_O_CREAT;
-        if (redir_type == 1) oflags |= MY_O_TRUNC;
-        else oflags |= MY_O_APPEND;
-
-        int64_t fd = relay_openat(sock, abs_dst, oflags, 0644);
-        if (fd < 0) {
-            fprintf(stderr, "base64: %s: %s\n", abs_dst, errno_str((int)(-fd)));
-            free(data);
-            return 1;
-        }
-
-        if (out_len > 0) {
-            relay_write(sock, fd, out_buf, out_len); // 一次性把解码后的二进制写入文件
-        }
-        relay_close(sock, fd);
-    } else {
-        // 没有重定向，还是老老实实输出到屏幕
-        fwrite(out_buf, 1, out_len, stdout);
-        fflush(stdout);
-    }
-
+    fflush(stdout);
     free(data);
     return 0;
 }
