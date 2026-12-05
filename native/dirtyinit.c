@@ -5379,6 +5379,11 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
             "                 adb,sdcard_rw,sdcard_r,ext_data_rw,ext_obb_rw,\n"
             "                 net_bt_admin,net_bt,inet,net_bw_stats,readproc,uhid\n"
             "  --keep-groups  Keep the relay's own groups (0,readproc) as well\n"
+            "  --no-wait      Do not wait for the child. The exec'd process is\n"
+            "                 detached (reparented to init) and keeps running;\n"
+            "                 dexec returns immediately. Use this to start\n"
+            "                 daemons: it also bypasses the 75s watchdog that\n"
+            "                 would otherwise SIGKILL a long-lived child.\n"
             "  <binary>       Absolute path to executable (must be valid entrypoint)\n"
             "  [args...]      Arguments passed to the exec'd binary\n"
         );
@@ -5395,6 +5400,7 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
     const char *explicit_domain = NULL;
     const char *groups_spec = NULL;
     int keep_groups = 0;
+    int no_wait = 0;
     int cmd_start = 1;  /* index into argv where the command starts */
 
     for (int i = 1; i < argc; i++) {
@@ -5462,6 +5468,10 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
                 i += 1;
             } else if (strcmp(argv[i], "--keep-groups") == 0) {
                 keep_groups = 1;
+                i += 1;
+            } else if (strcmp(argv[i], "--no-wait") == 0 ||
+                       strcmp(argv[i], "-w0") == 0) {
+                no_wait = 1;
                 i += 1;
             } else {
                 break;
@@ -5878,9 +5888,19 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
     }
     /* --- TALKING TO PARENT --- */
 
-    /* Start client-side logcat capture */
+    /* Start client-side logcat capture.
+     *
+     * The child is put in its OWN process group (setpgid) so the whole
+     * "sh -c 'logcat | grep'" pipeline can be signalled as a unit on
+     * cleanup. Killing only the sh pid leaves logcat and grep running:
+     * they get reparented, keep inheriting our stdout, and any caller that
+     * pipes dexec output (e.g. 'dexec ... | tail') blocks forever waiting
+     * for an EOF that never arrives. */
     logcat_pid = fork();
     if (logcat_pid == 0) {
+        setpgid(0, 0);                 /* become process-group leader */
+        signal(SIGTERM, SIG_DFL);      /* drop inherited handlers */
+        signal(SIGINT, SIG_DFL);
         char filter_cmd[1024];
         snprintf(filter_cmd, sizeof(filter_cmd),
             "exec logcat -b all -T '%s' -v brief"
@@ -5889,7 +5909,26 @@ static int cmd_dexec(int sock, int argc, char *argv[]) {
         execlp("sh", "sh", "-c", filter_cmd, NULL);
         _exit(127);
     }
-    if (logcat_pid > 0) track_child(logcat_pid);
+    if (logcat_pid > 0) {
+        /* Mirror setpgid in the parent to close the race where we would
+         * signal before the child reaches its own setpgid() call. */
+        setpgid(logcat_pid, logcat_pid);
+        track_child(logcat_pid);
+    }
+
+    /* --no-wait: the child has been exec'd and is detached; return at once.
+     *
+     * Intended for starting long-lived daemons (shizuku_server and friends).
+     * The child is reparented to init when we return, so it keeps running on
+     * its own and is NOT subject to the 75s SIGKILL below. */
+    if (no_wait) {
+        printf("[%lld] detached (--no-wait), not waiting\n", (long long)child_pid);
+        snprintf(marker_msg, sizeof(marker_msg),
+                 "\xF0\x9F\x94\xB5 END dexec (detached): %s [%s]", exec_binary, domain);
+        logdw_write_marker(sock, logdw_fd, marker_msg);
+        ret = 0;
+        goto cleanup;
+    }
 
     /* Wait for child with WNOHANG, then poll with increasing delays up to 75s.
      *
@@ -5966,9 +6005,14 @@ cleanup:
     if (logdw_fd >= 0)
         relay_close(sock, logdw_fd);
     if (logcat_pid > 0) {
-        usleep(500000);
-        kill(logcat_pid, SIGTERM);
         usleep(200000);
+        /* Kill the entire pipeline: sh AND its logcat/grep children.
+         * A negative pid signals the process group created above. */
+        kill(-logcat_pid, SIGTERM);
+        kill(logcat_pid, SIGTERM);      /* belt-and-suspenders for the race */
+        usleep(200000);
+        /* Escalate if anything survived SIGTERM so the group cannot linger. */
+        kill(-logcat_pid, SIGKILL);
         waitpid(logcat_pid, NULL, WNOHANG);
         /* Block SIGCHLD/SIGALRM during untrack_child to prevent
          * concurrent modification of g_child_pids[] from signal handlers */
