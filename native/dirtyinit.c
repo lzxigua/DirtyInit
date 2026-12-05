@@ -222,13 +222,24 @@ static void ovlog_write(int prio, const char *fmt, ...) {
 
 /* ARM64 Linux syscall numbers — socket */
 #define SYS_socket      198
+#define SYS_bind        200
+#define SYS_listen      201
+#define SYS_accept      202
 #define SYS_connect     203
+#define SYS_getsockname 204
+#define SYS_setsockopt  208
 
 /* socket constants */
 #define MY_AF_UNIX      1
 #define MY_AF_INET      2
 #define MY_SOCK_STREAM  1
 #define MY_SOCK_DGRAM   2
+
+/* socket options / flags */
+#define MY_SOL_SOCKET      1
+#define MY_SO_REUSEADDR    2
+#define MY_SOCK_NONBLOCK   0x800     /* O_NONBLOCK */
+#define MY_EAGAIN          11
 
 /* clock / wait */
 #define MY_CLOCK_REALTIME 0
@@ -8654,6 +8665,139 @@ static int cmd_getcon(int sock, int argc, char *argv[]) {
  * NEW COMMANDS — Network
  * ═══════════════════════════════════════════════════════════════════════════ */
 
+
+/* ── tcpbind: probe whether the relay domain may bind an INET socket ───────
+ *
+ * Architecture probe for the "single app" design: if the init domain can
+ * bind a loopback TCP port, the app (untrusted_app) can talk to the relay
+ * directly instead of going through adb. If it is denied, the adb detour
+ * stays mandatory.
+ *
+ *   tcpbind <port>          bind 127.0.0.1:<port>, listen, report result
+ *   tcpbind <port> --wild   bind 0.0.0.0:<port> instead
+ *   tcpbind <port> --hold   listen and wait for one connection, print peer
+ *
+ * Nothing is left behind: the socket is closed before returning.
+ */
+static int cmd_tcpbind(int sock, int argc, char *argv[]) {
+    int port = 0;
+    int wildcard = 0;
+    int hold = 0;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--wild") == 0) wildcard = 1;
+        else if (strcmp(argv[i], "--hold") == 0) hold = 1;
+        else if (argv[i][0] != '-') port = atoi(argv[i]);
+    }
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "tcpbind: usage: tcpbind <port> [--wild] [--hold]\n");
+        return 1;
+    }
+
+    /* 1) socket(AF_INET, SOCK_STREAM, 0) */
+    int64_t fd = send_syscall(sock, SYS_socket,
+                              MY_AF_INET, MY_SOCK_STREAM, 0, 0, 0, 0,
+                              0, NULL, 0, NULL, 0);
+    if (fd < 0) {
+        fprintf(stderr, "tcpbind: socket(AF_INET,SOCK_STREAM): %s\n",
+                fd == INT64_MIN ? "relay connection lost" : errno_str((int)(-fd)));
+        return 1;
+    }
+    printf("socket: fd=%lld\n", (long long)fd);
+
+    /* 2) SO_REUSEADDR — diagnostic only, a failure here is informative too */
+    {
+        uint8_t opt[8];
+        memset(opt, 0, sizeof(opt));
+        pack_u32(opt, 1);
+        int64_t r = send_syscall(sock, SYS_setsockopt,
+                                 (uint64_t)fd, MY_SOL_SOCKET, MY_SO_REUSEADDR,
+                                 0, 0, 0,
+                                 FLAG_X2_DATA, opt, 4, NULL, 0);
+        if (r < 0)
+            printf("setsockopt(SO_REUSEADDR): %s (continuing)\n",
+                   r == INT64_MIN ? "relay connection lost" : errno_str((int)(-r)));
+    }
+
+    /* 3) bind() with a 16-byte sockaddr_in built in the data area */
+    {
+        uint8_t page[PAGE_SIZE];
+        memset(page, 0, PAGE_SIZE);
+        pack_u64(page + 0,  SYS_bind);
+        pack_u64(page + 8,  (uint64_t)fd);   /* x0 = fd          */
+        pack_u64(page + 16, 0);              /* x1 = sockaddr off */
+        pack_u64(page + 24, 16);             /* x2 = addrlen      */
+        pack_u32(page + 56, FLAG_X1_DATA);
+
+        uint8_t *sa = page + DATA_OFFSET;
+        sa[0] = MY_AF_INET;                       /* sin_family lo */
+        sa[1] = 0;                                /* sin_family hi */
+        sa[2] = (uint8_t)(port >> 8);             /* sin_port, network order */
+        sa[3] = (uint8_t)(port & 0xFF);
+        /* sin_addr: 127.0.0.1 = 01 00 00 7F in network order; wildcard = 0 */
+        if (!wildcard) {
+            sa[4] = 127; sa[5] = 0; sa[6] = 0; sa[7] = 1;
+        }
+
+        send_full(sock, page, PAGE_SIZE);
+        uint8_t resp[PAGE_SIZE];
+        recv_full(sock, resp, PAGE_SIZE);
+        int64_t ret = unpack_i64(resp);
+        if (ret < 0) {
+            fprintf(stderr, "bind(127.0.0.1:%d): %s (%lld)\n",
+                    port, errno_str((int)(-ret)), (long long)-ret);
+            fprintf(stderr,
+                "  -> init domain CANNOT bind INET sockets; the adb detour stays.\n"
+                "  Check: logcat -d | grep 'avc.*name_bind'\n");
+            relay_close(sock, fd);
+            return 1;
+        }
+        printf("bind(%s:%d): OK\n", wildcard ? "0.0.0.0" : "127.0.0.1", port);
+    }
+
+    /* 4) listen(fd, backlog) */
+    {
+        int64_t r = send_syscall(sock, SYS_listen,
+                                 (uint64_t)fd, 8, 0, 0, 0, 0,
+                                 0, NULL, 0, NULL, 0);
+        if (r < 0) {
+            fprintf(stderr, "listen: %s\n",
+                    r == INT64_MIN ? "relay connection lost" : errno_str((int)(-r)));
+            relay_close(sock, fd);
+            return 1;
+        }
+        printf("listen: OK -> ** app can reach relay over TCP **\n");
+    }
+
+    /* 5) optional: wait for one peer, to prove an app-side connect works */
+    if (hold) {
+        printf("waiting for one connection on 127.0.0.1:%d ...\n", port);
+        fflush(stdout);
+        uint8_t page[PAGE_SIZE];
+        memset(page, 0, PAGE_SIZE);
+        pack_u64(page + 0, SYS_accept);
+        pack_u64(page + 8, (uint64_t)fd);   /* x0 = listen fd */
+        pack_u64(page + 16, 0);             /* x1 = addr ptr  */
+        pack_u64(page + 24, 0);             /* x2 = addrlen   */
+        pack_u32(page + 56, 0);
+        send_full(sock, page, PAGE_SIZE);
+        uint8_t resp[PAGE_SIZE];
+        recv_full(sock, resp, PAGE_SIZE);
+        int64_t peer = unpack_i64(resp);
+        if (peer < 0) {
+            fprintf(stderr, "accept: %s\n",
+                    peer == INT64_MIN ? "relay connection lost" : errno_str((int)(-peer)));
+        } else {
+            printf("accept: peer fd=%lld  ** end-to-end path confirmed **\n",
+                   (long long)peer);
+            relay_close(sock, peer);
+        }
+    }
+
+    relay_close(sock, fd);
+    return 0;
+}
+
 static int cmd_netstat(int sock, int argc, char *argv[]) {
     (void)argc; (void)argv;
     printf("=== TCP ===\n");
@@ -15283,6 +15427,7 @@ static const command_t commands[] = {
     /* Network */
     {"netstat",     cmd_netstat,    "netstat"},
     {"ss",          cmd_netstat,    "ss"},
+    {"tcpbind",     cmd_tcpbind,    "tcpbind <port> [--wild] [--hold] (probe: can init bind INET?)"},
     {"ifconfig",    cmd_ifconfig,   "ifconfig"},
 
     /* Block devices */
