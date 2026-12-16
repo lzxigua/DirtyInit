@@ -17396,6 +17396,7 @@ static int dispatch_line(int *sock, const char *line) {
     const char *cmd = argv[0];
 
     if (strcmp(cmd, "exit") == 0 || strcmp(cmd, "quit") == 0) {
+        send_syscall(*sock, SYS_exit, 1, 0, 0, 0, 0, 0, FLAG_EXIT, NULL, 0, NULL, 0);
         return DISPATCH_EXIT;
     }
 
